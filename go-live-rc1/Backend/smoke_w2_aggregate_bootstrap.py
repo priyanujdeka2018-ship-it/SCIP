@@ -2,7 +2,7 @@
 SCIP W2 smoke — GZip compression + aggregate /bootstrap route.
 
 Both behaviours ship behind default-OFF env flags (SCIP_ENABLE_GZIP,
-SCIP_ENABLE_BOOTSTRAP_ROUTE). Three isolated scenarios, each in its own
+SCIP_ENABLE_BOOTSTRAP_ROUTE). Four isolated scenarios, each in its own
 subprocess so flag/env/module state never leaks between them:
 
   A. both flags OFF (default): GET /bootstrap is 404 (route absent); the four
@@ -17,6 +17,9 @@ subprocess so flag/env/module state never leaks between them:
   C. gzip ON, /bootstrap ON: a large response carries Content-Encoding: gzip
      and, once decompressed, deep-equals the uncompressed scenario-A body —
      compression is transport-only and transparent.
+  D. /bootstrap ON, every source workbook unreadable: a section whose standalone
+     endpoint fails is disclosed as "unavailable"/"handler_error" without
+     exception detail, and every section that still works is served unchanged.
 
 Additivity: the canonicalized core payloads captured with flags off (A) must
 equal those captured with the flags on (B, C). W2 adds only gated code paths.
@@ -164,12 +167,44 @@ def scenario_c(out_path: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Scenario D — /bootstrap ON, unreadable sources: per-section isolation.
+# --------------------------------------------------------------------------- #
+def scenario_d(out_path: str) -> None:
+    with _client() as client:
+        boot = client.get("/bootstrap", headers=_headers("cco_gm_agm"))
+        assert boot.status_code == 200, f"one failing section must not fail /bootstrap: HTTP {boot.status_code}: {boot.text[:200]}"
+        body = boot.json()
+        endpoints, unavailable = body["endpoints"], body.get("unavailable", {})
+        failed = []
+        for name, path in SUBS:
+            standalone = client.get(path, headers=_headers("cco_gm_agm"))
+            if standalone.status_code == 200:
+                assert canonicalize(endpoints.get(name)) == canonicalize(standalone.json()), f"{name}: working section differs or is missing"
+            else:
+                failed.append(name)
+                assert name not in endpoints, f"{name}: failed section must not appear in endpoints"
+                assert unavailable.get(name) == {"status": "unavailable", "reason": "handler_error"}, \
+                    f"{name}: failure not disclosed: {unavailable.get(name)}"
+        assert failed and len(failed) < len(SUBS), f"scenario needs a mix of failing and working sections, failed={failed}"
+        assert body["status"] == "partial", f"status: {body['status']}"
+        json.dump({"failed": failed}, open(out_path, "w"))
+    print(f"[scenario D] isolation verified: {failed} disclosed, other sections served unchanged")
+
+
+# --------------------------------------------------------------------------- #
 # Orchestration.
 # --------------------------------------------------------------------------- #
 def run_scenarios() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     work = tempfile.mkdtemp(prefix="scip-w2-")
-    outs = {s: os.path.join(work, f"scenario_{s}.json") for s in "abc"}
+    outs = {s: os.path.join(work, f"scenario_{s}.json") for s in "abcd"}
+    # Scenario D sources: correctly named files that are not workbooks.
+    broken = os.path.join(work, "unreadable-sources")
+    os.makedirs(broken)
+    from file_resolver import VALID_R_CODES
+    for code in sorted(VALID_R_CODES):
+        with open(os.path.join(broken, f"{code}_unreadable.xlsx"), "w") as fh:
+            fh.write("not a workbook")
 
     common = {
         **os.environ,
@@ -182,6 +217,7 @@ def run_scenarios() -> int:
         "a": {"SCIP_ENABLE_BOOTSTRAP_ROUTE": "false", "SCIP_ENABLE_GZIP": "false"},
         "b": {"SCIP_ENABLE_BOOTSTRAP_ROUTE": "true", "SCIP_ENABLE_GZIP": "false"},
         "c": {"SCIP_ENABLE_BOOTSTRAP_ROUTE": "true", "SCIP_ENABLE_GZIP": "true"},
+        "d": {"SCIP_ENABLE_BOOTSTRAP_ROUTE": "true", "SCIP_ENABLE_GZIP": "false", "SCIP_SOURCE_ROOT": broken},
     }
     for name, env in scenarios.items():
         print(f"--- scenario {name.upper()} ---")
@@ -232,5 +268,7 @@ if __name__ == "__main__":
         scenario_b(os.environ["SCIP_W2_OUT"])
     elif scenario == "c":
         scenario_c(os.environ["SCIP_W2_OUT"])
+    elif scenario == "d":
+        scenario_d(os.environ["SCIP_W2_OUT"])
     else:
         sys.exit(run_scenarios())

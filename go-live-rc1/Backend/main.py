@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -303,7 +304,8 @@ async def cache_refresh() -> dict:
 # from those handlers unchanged. The URL-level RBAC permission that the auth
 # middleware enforces on each standalone path is re-checked here so aggregation
 # can never bypass it. Nothing is fabricated: an unavailable or RBAC-denied
-# sub-payload is disclosed under "unavailable", never replaced with a default.
+# sub-payload is disclosed under "unavailable", never replaced with a default,
+# and a sub-payload whose handler raises does not affect the others.
 # ---------------------------------------------------------------------------
 def _find_get_endpoint(router, path: str):
     if router is None:
@@ -342,7 +344,17 @@ async def bootstrap_aggregate(request: Request) -> JSONResponse:
         if endpoint is None:
             unavailable[name] = {"status": "unavailable", "reason": "endpoint_not_registered"}
             return
-        endpoints[name] = _response_to_dict(await invoke(endpoint))
+        # Isolate each section: one failing handler (or a section that cannot be
+        # serialized) is disclosed as unavailable and never takes down the
+        # others. Exception detail goes to the server log only.
+        try:
+            section = jsonable_encoder(_response_to_dict(await invoke(endpoint)))
+            JSONResponse(content=section)  # raises here, not on the final response
+        except Exception:
+            logger.exception("SCIP /bootstrap section failed: %s", path)
+            unavailable[name] = {"status": "unavailable", "reason": "handler_error"}
+            return
+        endpoints[name] = section
 
     await _aggregate("command_centres", "/command-centres", quickball_router, lambda ep: ep())
     await _aggregate("forecast_month_end", "/forecast/month-end", forecast_router, lambda ep: ep(None))
